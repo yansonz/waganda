@@ -19,7 +19,9 @@ vi.mock('@/components/record/AudioRecorder', () => ({
       <button type="button">녹음 시작</button>
       <button
         type="button"
-        onClick={() => onRecordingComplete(new Blob(['audio']), { durationSec: 1, mimeType: 'audio/webm' })}
+        onClick={() =>
+          onRecordingComplete(new Blob(['audio']), { durationSec: 1, mimeType: 'audio/webm' })
+        }
       >
         녹음 완료
       </button>
@@ -149,9 +151,12 @@ describe('/record — 1단계 라벨 사진', () => {
     await waitFor(() => expect(screen.getByLabelText('와인 이름')).toBeInTheDocument(), {
       timeout: 5000,
     });
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/알아보지 못했습니다/), {
-      timeout: 5000,
-    });
+    await waitFor(
+      () => expect(screen.getByRole('alert')).toHaveTextContent(/알아보지 못했습니다/),
+      {
+        timeout: 5000,
+      },
+    );
   });
 
   it('인식에 실패해도 이미 올린 사진은 시음에 붙는다', async () => {
@@ -186,9 +191,12 @@ describe('/record — 1단계 라벨 사진', () => {
     await waitFor(() => expect(screen.getByLabelText('라벨 사진 올리기')).toBeInTheDocument());
     await attachPhoto();
 
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/서비스에 연결하지 못했습니다/), {
-      timeout: 5000,
-    });
+    await waitFor(
+      () => expect(screen.getByRole('alert')).toHaveTextContent(/서비스에 연결하지 못했습니다/),
+      {
+        timeout: 5000,
+      },
+    );
   });
 
   it('사진 없이 이름만 입력해도 기록을 시작할 수 있다', async () => {
@@ -232,7 +240,9 @@ describe('/record — 2단계 녹음', () => {
     await waitFor(() => expect(screen.getByLabelText('라벨 사진 올리기')).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: '지금 반응 녹음하기' }));
 
-    await waitFor(() => expect(screen.getByRole('button', { name: /녹음 시작/ })).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /녹음 시작/ })).toBeInTheDocument(),
+    );
     const captureCall = calls.find((call) => call.url === '/api/tastings');
     expect(captureCall?.body).toEqual(expect.objectContaining({ tastedAt: expect.any(String) }));
     expect(captureCall?.body).not.toHaveProperty('wineId');
@@ -264,7 +274,9 @@ describe('/record — 2단계 녹음', () => {
       }),
     );
     await waitFor(() =>
-      expect(calls.find((call) => call.url === '/api/tastings/tasting-1/analyze')?.body).toEqual({}),
+      expect(calls.find((call) => call.url === '/api/tastings/tasting-1/analyze')?.body).toEqual(
+        {},
+      ),
     );
   });
 
@@ -274,7 +286,9 @@ describe('/record — 2단계 녹음', () => {
 
     await waitFor(() => expect(screen.getByLabelText('라벨 사진 올리기')).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: '지금 반응 녹음하기' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: /녹음 시작/ })).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /녹음 시작/ })).toBeInTheDocument(),
+    );
 
     await attachPhoto();
     await waitFor(
@@ -293,14 +307,95 @@ describe('/record — 2단계 녹음', () => {
 
     await waitFor(() => expect(screen.getByLabelText('라벨 사진 올리기')).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: '지금 반응 녹음하기' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: '녹음 완료' })).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '녹음 완료' })).toBeInTheDocument(),
+    );
     await userEvent.click(screen.getByRole('button', { name: '녹음 완료' }));
     await waitFor(() => expect(calls.some((call) => call.url.endsWith('/recordings'))).toBe(true));
 
     await attachPhoto();
     await waitFor(() =>
-      expect(calls.find((call) => call.url === '/api/tastings/tasting-1/analyze')?.body).toEqual({}),
+      expect(calls.find((call) => call.url === '/api/tastings/tasting-1/analyze')?.body).toEqual(
+        {},
+      ),
     );
+  });
+
+  it('사진을 올리거나 인식하는 동안에는 녹음 시작 버튼이 비활성화된다', async () => {
+    let releaseAnalyze: (response: Response) => void = () => undefined;
+    const analyzePending = new Promise<Response>((resolve) => {
+      releaseAnalyze = resolve;
+    });
+    const { calls } = stubFetch();
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input) === '/api/labels/analyze' ? analyzePending : baseFetch(input, init),
+    );
+    render(<RecordPage />);
+    await waitFor(() => expect(screen.getByLabelText('라벨 사진 올리기')).toBeInTheDocument());
+    await attachPhoto();
+
+    await waitFor(() => expect(screen.getByText('라벨 읽는 중…')).toBeInTheDocument(), {
+      timeout: 5000,
+    });
+    expect(screen.getByRole('button', { name: '지금 반응 녹음하기' })).toBeDisabled();
+
+    releaseAnalyze(
+      new Response(
+        JSON.stringify({
+          label: {
+            recognized: true,
+            name: { value: 'Château Margaux', confidence: 'high' },
+            sourceUrls: [],
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    await waitFor(() => expect(screen.getByText(/Château Margaux/)).toBeInTheDocument(), {
+      timeout: 5000,
+    });
+    expect(calls.filter((call) => call.url === '/api/tastings')).toHaveLength(1);
+  });
+
+  it('녹음 캡처 생성이 진행 중일 때 사진 인식이 끝나도 시음은 하나만 만든다', async () => {
+    let releaseTasting: (response: Response) => void = () => undefined;
+    const tastingPending = new Promise<Response>((resolve) => {
+      releaseTasting = resolve;
+    });
+    const { calls } = stubFetch();
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input) === '/api/tastings' && init?.method === 'POST'
+        ? (calls.push({ url: '/api/tastings', method: 'POST' }), tastingPending)
+        : baseFetch(input, init),
+    );
+    render(<RecordPage />);
+    await waitFor(() => expect(screen.getByLabelText('라벨 사진 올리기')).toBeInTheDocument());
+
+    // 녹음 캡처 생성 요청이 아직 끝나지 않은 상태에서 사진 흐름이 진행된다
+    await userEvent.click(screen.getByRole('button', { name: '지금 반응 녹음하기' }));
+    await attachPhoto();
+    await waitFor(() => expect(calls.some((call) => call.url === '/api/wines')).toBe(true), {
+      timeout: 5000,
+    });
+
+    releaseTasting(
+      new Response(JSON.stringify({ tastingId: 'tasting-1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
+    await waitFor(
+      () => expect(screen.getByText(/Château Margaux 2015 · 프랑스/)).toBeInTheDocument(),
+      { timeout: 5000 },
+    );
+    expect(calls.filter((call) => call.url === '/api/tastings')).toHaveLength(1);
+    expect(calls.find((call) => call.url === '/api/tastings/tasting-1/wine')?.body).toEqual({
+      wineId: 'wine-1',
+      labelImageKey: 'labels/abc.jpg',
+    });
   });
 
   it('와인을 확인하면 녹음 컨트롤이 나타난다', async () => {

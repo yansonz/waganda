@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import { MAX_RECORDINGS_PER_TASTING, type LabelExtraction } from '@waganda/schemas';
 import { EditorOnly, EditorSessionProvider } from '@/components/auth/EditorSession';
 import { WriteActionGuard, useWriteAction } from '@/components/auth/WriteActionGuard';
@@ -49,6 +49,10 @@ type Step2State =
   | { kind: 'done'; tastingId: string; analysisStarted: boolean }
   | { kind: 'error'; message: string };
 
+type EnsureCaptureResult =
+  | { tastingId: string; created: boolean }
+  | { error: string; unauthorized?: boolean; network?: boolean };
+
 function RecordCapture(): ReactElement {
   const { runWriteAction } = useWriteAction({ formId: FORM_ID });
 
@@ -57,39 +61,70 @@ function RecordCapture(): ReactElement {
   const [captureTastingId, setCaptureTastingId] = useState<string | null>(null);
   const [creatingCapture, setCreatingCapture] = useState(false);
   const [manualName, setManualName] = useState('');
-  const [recordingCount, setRecordingCount] = useState(0);
+  const [recordingCount, setRecordingCountState] = useState(0);
   const [incompleteCaptures, setIncompleteCaptures] = useState<IncompleteCapture[]>([]);
   const [resumedCapture, setResumedCapture] = useState<IncompleteCapture | null>(null);
 
-  const resumeCapture = useCallback((capture: IncompleteCapture) => {
-    setCaptureTastingId(capture.tastingId);
-    setRecordingCount(capture.recordingCount);
-    setStep2({ kind: 'idle' });
-    setResumedCapture(capture);
+  /*
+   * 비동기 흐름(사진 인식 등 수 초 걸리는 작업)이 끝났을 때 최신 값을 읽도록 ref 로 함께 둔다.
+   * useCallback 클로저의 state 는 작업 시작 시점 값이라, 그 사이 시작된 녹음 캡처를 못 본다.
+   * 그러면 같은 기록에 합류하지 못하고 시음이 둘로 갈라진다.
+   */
+  const captureTastingIdRef = useRef<string | null>(null);
+  const capturePromiseRef = useRef<Promise<EnsureCaptureResult> | null>(null);
+  const recordingCountRef = useRef(0);
+  const wineReadyRef = useRef(false);
 
-    if (capture.kind === 'needs_audio' && capture.wine) {
-      const summary = `${capture.wine.name}${capture.wine.vintage ? ` ${capture.wine.vintage}` : ''}`;
-      setStep1({
-        kind: 'ready',
-        wineId: capture.wine.wineId,
-        tastingId: capture.tastingId,
-        summary,
-        attachedToExisting: false,
-      });
-      return;
-    }
-
-    setStep1({ kind: 'idle' });
+  const setCapture = useCallback((tastingId: string) => {
+    captureTastingIdRef.current = tastingId;
+    setCaptureTastingId(tastingId);
   }, []);
+
+  const setRecordingCount = useCallback((count: number) => {
+    recordingCountRef.current = count;
+    setRecordingCountState(count);
+  }, []);
+
+  const updateStep1 = useCallback((next: Step1State) => {
+    wineReadyRef.current = next.kind === 'ready';
+    setStep1(next);
+  }, []);
+
+  const resumeCapture = useCallback(
+    (capture: IncompleteCapture) => {
+      setCapture(capture.tastingId);
+      setRecordingCount(capture.recordingCount);
+      setStep2({ kind: 'idle' });
+      setResumedCapture(capture);
+
+      if (capture.kind === 'needs_audio' && capture.wine) {
+        const summary = `${capture.wine.name}${capture.wine.vintage ? ` ${capture.wine.vintage}` : ''}`;
+        updateStep1({
+          kind: 'ready',
+          wineId: capture.wine.wineId,
+          tastingId: capture.tastingId,
+          summary,
+          attachedToExisting: false,
+        });
+        return;
+      }
+
+      updateStep1({ kind: 'idle' });
+    },
+    [setCapture, setRecordingCount, updateStep1],
+  );
 
   const deleteIncompleteCapture = useCallback(
     async (capture: IncompleteCapture) => {
-      if (!window.confirm('이 미완성 기록을 삭제하시겠습니까? 저장된 녹음도 함께 삭제됩니다.')) return;
+      if (!window.confirm('이 미완성 기록을 삭제하시겠습니까? 저장된 녹음도 함께 삭제됩니다.'))
+        return;
       const response = await runWriteAction(`/api/tastings/${capture.tastingId}`, {
         method: 'DELETE',
       });
       if (response.ok) {
-        setIncompleteCaptures((prev) => prev.filter((item) => item.tastingId !== capture.tastingId));
+        setIncompleteCaptures((prev) =>
+          prev.filter((item) => item.tastingId !== capture.tastingId),
+        );
       }
     },
     [runWriteAction],
@@ -120,6 +155,56 @@ function RecordCapture(): ReactElement {
     const capture = incompleteCaptures.find((item) => item.tastingId === tastingId);
     if (capture) resumeCapture(capture);
   }, [captureTastingId, incompleteCaptures, resumeCapture]);
+
+  /**
+   * 캡처(시음 세션) id 를 보장한다. 사진 경로와 녹음 경로가 모두 여기를 거치며,
+   * 생성 중인 요청을 공유하므로 동시에 불려도 시음은 하나만 만들어진다.
+   * `initial` 은 이 호출이 실제로 시음을 **새로 만들 때만** 본문에 쓰인다 (사진 우선 흐름).
+   * `created` 가 false 면 이미 있던 캡처이므로 호출자가 와인을 붙여야 한다.
+   */
+  const ensureCapture = useCallback(
+    (initial?: { wineId: string; labelImageKey?: string }): Promise<EnsureCaptureResult> => {
+      if (captureTastingIdRef.current) {
+        return Promise.resolve({ tastingId: captureTastingIdRef.current, created: false });
+      }
+      if (capturePromiseRef.current) {
+        return capturePromiseRef.current.then((result) =>
+          'tastingId' in result ? { tastingId: result.tastingId, created: false } : result,
+        );
+      }
+
+      const promise = (async (): Promise<EnsureCaptureResult> => {
+        try {
+          const response = await runWriteAction('/api/tastings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ...(initial ? { wineId: initial.wineId, labelImageKey: initial.labelImageKey } : {}),
+              tastedAt: new Date().toISOString(),
+            }),
+          });
+          if (!response.ok) {
+            const body = (await response.json().catch(() => ({}))) as { message?: string };
+            return { error: body.message ?? '', unauthorized: response.status === 401 };
+          }
+          const body = (await response.json()) as { tastingId?: string; id?: string };
+          const tastingId = body.tastingId ?? body.id;
+          if (!tastingId) return { error: '' };
+          setCapture(tastingId);
+          return { tastingId, created: true };
+        } catch {
+          return { error: '', network: true };
+        }
+      })();
+
+      capturePromiseRef.current = promise;
+      void promise.then(() => {
+        capturePromiseRef.current = null;
+      });
+      return promise;
+    },
+    [runWriteAction, setCapture],
+  );
 
   /** 초안 와인 + 시음 세션을 만든다 (사진 인식 결과 또는 직접 입력한 이름 기반) */
   const createDraftAndTasting = useCallback(
@@ -200,43 +285,28 @@ function RecordCapture(): ReactElement {
         }).catch(() => undefined);
       }
 
-      if (captureTastingId) {
-        const attachResponse = await runWriteAction(`/api/tastings/${captureTastingId}/wine`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ wineId, labelImageKey }),
-        });
-        if (!attachResponse.ok) {
-          if (attachResponse.status === 401) return { error: '' };
-          return { error: '현재 기록에 와인 정보를 연결하지 못했습니다.' };
-        }
-        return { wineId, tastingId: captureTastingId, attachedToExisting };
-      }
-
-      const tastingResponse = await runWriteAction('/api/tastings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          wineId,
-          tastedAt: new Date().toISOString(),
-          labelImageKey,
-        }),
-      });
-
-      if (!tastingResponse.ok) {
-        if (tastingResponse.status === 401) return { error: '' };
+      const capture = await ensureCapture({ wineId, labelImageKey });
+      if (!('tastingId' in capture)) {
+        if (capture.unauthorized) return { error: '' };
         return { error: '시음 기록을 만들지 못했습니다.' };
       }
-      const tastingBody = (await tastingResponse.json()) as {
-        tastingId?: string;
-        id?: string;
-      };
-      const tastingId = tastingBody.tastingId ?? tastingBody.id;
-      if (!tastingId) return { error: '시음 기록을 만들지 못했습니다.' };
+      if (capture.created) {
+        return { wineId, tastingId: capture.tastingId, attachedToExisting };
+      }
 
-      return { wineId, tastingId, attachedToExisting };
+      // 이미 있는 캡처(녹음 우선·이어하기·동시에 시작된 녹음)에는 와인을 붙인다
+      const attachResponse = await runWriteAction(`/api/tastings/${capture.tastingId}/wine`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wineId, labelImageKey }),
+      });
+      if (!attachResponse.ok) {
+        if (attachResponse.status === 401) return { error: '' };
+        return { error: '현재 기록에 와인 정보를 연결하지 못했습니다.' };
+      }
+      return { wineId, tastingId: capture.tastingId, attachedToExisting };
     },
-    [captureTastingId, runWriteAction],
+    [ensureCapture, runWriteAction],
   );
 
   /** 와인 정보가 갖춰진 캡처의 최종 분석을 백그라운드에서 예약한다. */
@@ -254,42 +324,33 @@ function RecordCapture(): ReactElement {
 
   /** 녹음 우선 흐름에서 사용할 빈 캡처를 만든다. */
   const startRecordingCapture = useCallback(async () => {
-    if (captureTastingId || creatingCapture) return;
+    if (captureTastingIdRef.current || creatingCapture) return;
     setCreatingCapture(true);
     try {
-      const response = await runWriteAction('/api/tastings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tastedAt: new Date().toISOString() }),
-      });
-      if (!response.ok) {
-        const body = (await response.json().catch(() => ({}))) as { message?: string };
-        setStep2({ kind: 'error', message: body.message ?? '녹음을 준비하지 못했습니다.' });
-        return;
+      const result = await ensureCapture();
+      if (!('tastingId' in result)) {
+        if (result.unauthorized) return;
+        setStep2({
+          kind: 'error',
+          message: result.network
+            ? '네트워크 오류로 녹음을 준비하지 못했습니다.'
+            : result.error || '녹음을 준비하지 못했습니다.',
+        });
       }
-      const body = (await response.json()) as { tastingId?: string; id?: string };
-      const tastingId = body.tastingId ?? body.id;
-      if (!tastingId) {
-        setStep2({ kind: 'error', message: '녹음을 준비하지 못했습니다.' });
-        return;
-      }
-      setCaptureTastingId(tastingId);
-    } catch {
-      setStep2({ kind: 'error', message: '네트워크 오류로 녹음을 준비하지 못했습니다.' });
     } finally {
       setCreatingCapture(false);
     }
-  }, [captureTastingId, creatingCapture, runWriteAction]);
+  }, [creatingCapture, ensureCapture]);
 
   /** 1단계 — 사진 선택 시: 업로드 → 인식 → 초안 와인·시음 생성 */
   const handlePhoto = useCallback(
     async (input: File) => {
-      setStep1({ kind: 'uploading' });
+      updateStep1({ kind: 'uploading' });
 
       // 아이폰 HEIC 는 인식 모델이 읽지 못하고, 원본 해상도는 과하다 → JPEG 로 축소·변환
       const prepared = await prepareLabelImage(input);
       if (!prepared.ok) {
-        setStep1({ kind: 'manual', message: prepared.reason });
+        updateStep1({ kind: 'manual', message: prepared.reason });
         return;
       }
       const file = prepared.file;
@@ -303,7 +364,7 @@ function RecordCapture(): ReactElement {
 
         if (!presign.ok) {
           const body = (await presign.json().catch(() => ({}))) as { message?: string };
-          setStep1({ kind: 'manual', message: body.message ?? '사진을 올리지 못했습니다.' });
+          updateStep1({ kind: 'manual', message: body.message ?? '사진을 올리지 못했습니다.' });
           return;
         }
 
@@ -321,21 +382,21 @@ function RecordCapture(): ReactElement {
           });
         } catch {
           // 저장소에 직접 올리는 단계 — 로컬에서는 S3 가 떠 있지 않으면 여기서 막힌다
-          setStep1({
+          updateStep1({
             kind: 'manual',
             message: '사진 저장소에 연결하지 못했습니다. 이름만 입력해 계속할 수 있습니다.',
           });
           return;
         }
         if (!put.ok) {
-          setStep1({
+          updateStep1({
             kind: 'manual',
             message: `사진 업로드가 거부되었습니다. (오류 ${put.status})`,
           });
           return;
         }
 
-        setStep1({ kind: 'analyzing' });
+        updateStep1({ kind: 'analyzing' });
 
         const analyze = await runWriteAction('/api/labels/analyze', {
           method: 'POST',
@@ -349,7 +410,7 @@ function RecordCapture(): ReactElement {
             analyze.status >= 500
               ? '라벨 인식 서비스에 연결하지 못했습니다. 사진은 저장했으니 이름만 입력해 주세요.'
               : '라벨을 알아보지 못했습니다. 사진은 저장했으니 이름만 입력해 주세요.';
-          setStep1({ kind: 'manual', message, labelImageKey: imageKey });
+          updateStep1({ kind: 'manual', message, labelImageKey: imageKey });
           return;
         }
 
@@ -357,7 +418,7 @@ function RecordCapture(): ReactElement {
         const name = label?.name?.value;
         if (!label || !label.recognized || !name) {
           // R3: 인식 실패 시에도 첨부한 사진은 유지한다
-          setStep1({
+          updateStep1({
             kind: 'manual',
             message: '라벨을 알아보지 못했습니다. 사진은 저장했으니 이름만 입력해 주세요.',
             labelImageKey: imageKey,
@@ -367,7 +428,7 @@ function RecordCapture(): ReactElement {
 
         const created = await createDraftAndTasting({ name, label }, imageKey);
         if ('error' in created) {
-          setStep1({
+          updateStep1({
             kind: 'manual',
             message: created.error || undefined,
             labelImageKey: imageKey,
@@ -375,13 +436,14 @@ function RecordCapture(): ReactElement {
           return;
         }
 
-        const analysisStarted =
-          recordingCount > 0 ? await triggerAnalysis(created.tastingId) : false;
-        if (recordingCount > 0) {
+        // 인식이 도는 동안 저장된 녹음까지 반영하려면 ref 로 최신 값을 읽어야 한다
+        const hasRecording = recordingCountRef.current > 0;
+        const analysisStarted = hasRecording ? await triggerAnalysis(created.tastingId) : false;
+        if (hasRecording) {
           setStep2({ kind: 'done', tastingId: created.tastingId, analysisStarted });
         }
-        setCaptureTastingId(created.tastingId);
-        setStep1({
+        setCapture(created.tastingId);
+        updateStep1({
           kind: 'ready',
           wineId: created.wineId,
           tastingId: created.tastingId,
@@ -389,13 +451,13 @@ function RecordCapture(): ReactElement {
           attachedToExisting: created.attachedToExisting,
         });
       } catch {
-        setStep1({
+        updateStep1({
           kind: 'manual',
           message: '사진을 처리하지 못했습니다. 이름만 입력해 계속할 수 있습니다.',
         });
       }
     },
-    [runWriteAction, createDraftAndTasting, recordingCount, triggerAnalysis],
+    [runWriteAction, createDraftAndTasting, setCapture, triggerAnalysis, updateStep1],
   );
 
   /** 1단계 폴백 — 이름만 입력해 초안 와인·시음 생성 */
@@ -406,37 +468,38 @@ function RecordCapture(): ReactElement {
     // 인식에 실패했더라도 이미 올라간 사진은 시음에 붙여 둔다 (R3)
     const keptImageKey = step1.kind === 'manual' ? step1.labelImageKey : undefined;
 
-    setStep1({ kind: 'analyzing' });
+    updateStep1({ kind: 'analyzing' });
     const created = await createDraftAndTasting({ name }, keptImageKey);
     if ('error' in created) {
-      setStep1({
+      updateStep1({
         kind: 'manual',
         message: created.error || undefined,
         labelImageKey: keptImageKey,
       });
       return;
     }
-    const analysisStarted = recordingCount > 0 ? await triggerAnalysis(created.tastingId) : false;
-    if (recordingCount > 0) {
+    const hasRecording = recordingCountRef.current > 0;
+    const analysisStarted = hasRecording ? await triggerAnalysis(created.tastingId) : false;
+    if (hasRecording) {
       setStep2({ kind: 'done', tastingId: created.tastingId, analysisStarted });
     }
-    setCaptureTastingId(created.tastingId);
-    setStep1({
+    setCapture(created.tastingId);
+    updateStep1({
       kind: 'ready',
       wineId: created.wineId,
       tastingId: created.tastingId,
       summary: name,
       attachedToExisting: created.attachedToExisting,
     });
-  }, [manualName, createDraftAndTasting, recordingCount, step1, triggerAnalysis]);
+  }, [manualName, createDraftAndTasting, setCapture, step1, triggerAnalysis, updateStep1]);
 
   /** 2단계 — 녹음 종료 시: 사전 서명 URL 발급 → 업로드 → 분석 시작 (자동 저장) */
   const handleRecordingComplete = useCallback(
     async (blob: Blob, meta: { durationSec: number; mimeType: string }) => {
-      if (!captureTastingId) return;
-      const tastingId = captureTastingId;
+      const tastingId = captureTastingIdRef.current;
+      if (!tastingId) return;
 
-      if (recordingCount >= MAX_RECORDINGS_PER_TASTING) {
+      if (recordingCountRef.current >= MAX_RECORDINGS_PER_TASTING) {
         setStep2({
           kind: 'error',
           message: `녹음은 최대 ${MAX_RECORDINGS_PER_TASTING}개까지 붙일 수 있습니다.`,
@@ -487,26 +550,27 @@ function RecordCapture(): ReactElement {
           return;
         }
 
-        setRecordingCount((count) => count + 1);
+        setRecordingCount(recordingCountRef.current + 1);
 
         /*
          * 업로드가 끝나면 분석을 시작한다.
          * 배포 환경에서는 AgentCore 파이프라인이, 로컬에서는 로컬 파이프라인이 돈다.
          * 실패해도 녹음은 저장돼 있으므로 화면을 막지 않는다(상세에서 재분석 가능).
          */
-        const analysisStarted =
-          step1.kind === 'ready' ? await triggerAnalysis(tastingId) : false;
+        const analysisStarted = wineReadyRef.current ? await triggerAnalysis(tastingId) : false;
 
         setStep2({ kind: 'done', tastingId, analysisStarted });
       } catch {
         setStep2({ kind: 'error', message: '네트워크 오류로 녹음을 저장하지 못했습니다.' });
       }
     },
-    [captureTastingId, recordingCount, runWriteAction, step1, triggerAnalysis],
+    [runWriteAction, setRecordingCount, triggerAnalysis],
   );
 
   const wineReady = step1.kind === 'ready';
   const recordingReady = captureTastingId !== null;
+  // 사진을 올리거나 읽는 중에 녹음 캡처를 시작하면 기록이 둘로 갈라질 수 있어 잠시 막는다
+  const photoBusy = step1.kind === 'uploading' || step1.kind === 'analyzing';
 
   return (
     <main className="mx-auto max-w-md space-y-8 p-4">
@@ -521,7 +585,10 @@ function RecordCapture(): ReactElement {
       )}
 
       {resumedCapture && (
-        <p role="status" className="rounded-lg border border-gold-500/25 bg-ink-900/60 p-3 text-sm text-cream-200">
+        <p
+          role="status"
+          className="rounded-lg border border-gold-500/25 bg-ink-900/60 p-3 text-sm text-cream-200"
+        >
           {resumedCapture.kind === 'needs_wine'
             ? `기존 녹음 ${resumedCapture.recordingCount}개에 라벨 사진이나 와인 이름을 연결합니다.`
             : '기존 와인 정보에 반응 녹음을 이어서 남깁니다.'}
@@ -531,7 +598,7 @@ function RecordCapture(): ReactElement {
       {/* ── 1단계: 라벨 사진 ─────────────────────────────── */}
       <section aria-labelledby="step-wine" className="space-y-3">
         <h2 id="step-wine" className="text-muted text-sm">
-와인 라벨 · 나중에 붙여도 됩니다
+          와인 라벨 · 나중에 붙여도 됩니다
         </h2>
 
         {step1.kind === 'idle' && (
@@ -564,7 +631,7 @@ function RecordCapture(): ReactElement {
             <button
               type="button"
               className="text-muted text-xs underline"
-              onClick={() => setStep1({ kind: 'manual' })}
+              onClick={() => updateStep1({ kind: 'manual' })}
             >
               사진 없이 이름만 입력
             </button>
@@ -621,7 +688,7 @@ function RecordCapture(): ReactElement {
               className="text-muted text-xs underline"
               onClick={() => {
                 setManualName('');
-                setStep1({ kind: 'manual' });
+                updateStep1({ kind: 'manual' });
               }}
             >
               다름
@@ -633,14 +700,14 @@ function RecordCapture(): ReactElement {
       {/* ── 2단계: 녹음 ──────────────────────────────────── */}
       <section aria-labelledby="step-record" className="space-y-3">
         <h2 id="step-record" className="text-muted text-sm">
-반응 녹음
+          반응 녹음
         </h2>
 
         {!recordingReady ? (
           <button
             type="button"
             onClick={() => void startRecordingCapture()}
-            disabled={creatingCapture}
+            disabled={creatingCapture || photoBusy}
             className="w-full rounded-xl border border-gold-500/40 px-4 py-3 text-sm text-gold-300 hover:bg-gold-500/10 disabled:opacity-40"
           >
             {creatingCapture ? '녹음 준비 중…' : '지금 반응 녹음하기'}
